@@ -15,6 +15,29 @@ const RESERVED: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
     "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+const SIDECAR_EXT: [&str; 3] = ["xmp", "dop", "pp3"];
+
+fn sidecars(path: &Path) -> Vec<PathBuf> {
+    if !crate::deck::is_raw(path) {
+        return Vec::new();
+    }
+    let (Some(stem), Some(dir)) = (path.file_stem().and_then(|s| s.to_str()), path.parent()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(stem))
+                && p.extension()
+                    .map(|e| SIDECAR_EXT.contains(&e.to_string_lossy().to_lowercase().as_str()))
+                    .unwrap_or(false)
+        })
+        .collect();
+    out.sort();
+    out
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +76,7 @@ struct Item {
     card_id: Option<i64>,
     from: PathBuf,
     to: Option<PathBuf>,
+    extras: Vec<(PathBuf, Option<PathBuf>)>,
     step: String,
 }
 
@@ -97,6 +121,45 @@ pub fn free_name(dir: &Path, name: &str, taken: &[String]) -> String {
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let ext = p.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
     (2..).map(|i| format!("{stem} ({i}){ext}")).find(|n| is_free(n)).expect("free name")
+}
+
+fn free_name_with(dir: &Path, name: &str, taken: &mut Vec<String>, extras: &[PathBuf]) -> String {
+    let exts: Vec<String> = extras.iter().filter_map(|p| p.extension().map(|e| e.to_string_lossy().into_owned())).collect();
+    let is_free = |n: &str| {
+        let stem = Path::new(n).file_stem().and_then(|s| s.to_str()).unwrap_or(n);
+        let named = |x: &str| dir.join(x).exists() || taken.iter().any(|t| t.eq_ignore_ascii_case(x));
+        !named(n) && exts.iter().all(|e| !named(&format!("{stem}.{e}")))
+    };
+    let picked = if is_free(name) {
+        name.to_string()
+    } else {
+        let p = Path::new(name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+        let ext = p.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+        (2..).map(|i| format!("{stem} ({i}){ext}")).find(|n| is_free(n)).expect("free name")
+    };
+    taken.push(picked.clone());
+    let stem = Path::new(&picked).file_stem().and_then(|s| s.to_str()).unwrap_or(&picked);
+    for e in &exts {
+        taken.push(format!("{stem}.{e}"));
+    }
+    picked
+}
+
+fn with_stem(to: &Path, from: &Path) -> PathBuf {
+    let stem = to.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let ext = from.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    to.with_file_name(format!("{stem}.{ext}"))
+}
+
+fn pick_name(dir: &Path, name: &str, taken: &mut Vec<String>, companions: &[PathBuf]) -> String {
+    if companions.is_empty() {
+        let picked = free_name(dir, name, taken);
+        taken.push(picked.clone());
+        picked
+    } else {
+        free_name_with(dir, name, taken, companions)
+    }
 }
 
 pub fn validate_pile_name(name: &str) -> AppResult<String> {
@@ -202,14 +265,16 @@ fn set_state(conn: &Connection, move_id: i64, state: &str, error: Option<&str>) 
 
 fn load_items(conn: &Connection, move_id: i64) -> AppResult<Vec<Item>> {
     let mut st = conn.prepare(
-        "SELECT id, card_id, from_path, to_path, step FROM move_item WHERE move_id = ?1 ORDER BY id",
+        "SELECT id, card_id, from_path, to_path, step, extras FROM move_item WHERE move_id = ?1 ORDER BY id",
     )?;
     let rows = st.query_map(params![move_id], |r| {
+        let extras: Vec<(String, Option<String>)> = serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default();
         Ok(Item {
             id: r.get(0)?,
             card_id: r.get(1)?,
             from: PathBuf::from(r.get::<_, String>(2)?),
             to: r.get::<_, Option<String>>(3)?.map(PathBuf::from),
+            extras: extras.into_iter().map(|(f, t)| (PathBuf::from(f), t.map(PathBuf::from))).collect(),
             step: r.get(4)?,
         })
     })?;
@@ -241,22 +306,61 @@ pub fn load_move(conn: &Connection, move_id: i64) -> AppResult<MoveView> {
     Ok(MoveView { id: move_id, at, method, pile_id, pile_name, is_trash, state, error, review, items })
 }
 
+fn trash_file(path: &Path) -> AppResult<()> {
+    retry(|| trash::delete(path).map_err(io::Error::other)).map_err(|e| {
+        AppError::new(
+            "TRASH",
+            format!("Не получилось отправить «{}» в корзину ({e}). Проверь, что корзина включена для этого диска, и попробуй снова.", file_label(path)),
+        )
+    })
+}
+
+fn move_extras(item: &Item, rename: RenameFn) -> AppResult<()> {
+    for (from, to) in &item.extras {
+        if let Some(to) = to {
+            transfer(from, to, rename, || Ok(()))?;
+        }
+    }
+    Ok(())
+}
+
+fn trash_extras(item: &Item) -> AppResult<()> {
+    for (from, _) in &item.extras {
+        trash_file(from)?;
+    }
+    Ok(())
+}
+
+fn roll_back_pair(to: &Path, from: &Path, rename: RenameFn) -> AppResult<()> {
+    let _ = fs::remove_file(part_path(to));
+    match (from.exists(), to.exists()) {
+        (true, true) => fs::remove_file(to).map_err(|e| io_error(&e, to)),
+        (false, true) => transfer(to, from, rename, || Ok(())),
+        _ => Ok(()),
+    }
+}
+
 fn roll_back_item(item: &Item, rename: RenameFn) -> AppResult<()> {
     match &item.to {
         None => {
-            if item.from.exists() {
-                Ok(())
-            } else {
-                trash_restore(&item.from)
+            if !item.from.exists() {
+                trash_restore(&item.from)?;
             }
+            for (from, _) in item.extras.iter().rev() {
+                if !from.exists() {
+                    trash_restore(from)?;
+                }
+            }
+            Ok(())
         }
         Some(to) => {
-            let _ = fs::remove_file(part_path(to));
-            match (item.from.exists(), to.exists()) {
-                (true, true) => fs::remove_file(to).map_err(|e| io_error(&e, to)),
-                (false, true) => transfer(to, &item.from, rename, || Ok(())),
-                _ => Ok(()),
+            roll_back_pair(to, &item.from, rename)?;
+            for (from, to) in item.extras.iter().rev() {
+                if let Some(to) = to {
+                    roll_back_pair(to, from, rename)?;
+                }
             }
+            Ok(())
         }
     }
 }
@@ -323,28 +427,44 @@ fn move_into(
         if status != "in_deck" && status != "deferred" {
             return Err(AppError::new("NOT_IN_DECK", format!("«{file_name}» уже не в колоде — его переместили вне Sorter. Колода обновится сама.")));
         }
+        let from = Path::new(&deck_path).join(&file_name);
+        let companions = sidecars(&from);
         let to = if pile.is_trash {
             None
         } else {
             let base = Path::new(&file_name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file_name.clone());
-            let name = free_name(&dir, &base, &taken);
-            taken.push(name.clone());
+            let name = pick_name(&dir, &base, &mut taken, &companions);
             Some(dir.join(name))
         };
-        items.push(Item { id: 0, card_id: Some(card_id), from: Path::new(&deck_path).join(&file_name), to, step: "planned".into() });
+        let extras = companions
+            .into_iter()
+            .map(|p| {
+                let dst = to.as_ref().map(|t| with_stem(t, &p));
+                (p, dst)
+            })
+            .collect();
+        items.push(Item { id: 0, card_id: Some(card_id), from, to, extras, step: "planned".into() });
     }
     for path in paths {
         if !path.is_file() && !(pile.is_trash && method == "dirs" && path.is_dir()) {
             return Err(AppError::new("FILE_NOT_THERE", format!("Файла «{}» уже нет на месте", file_label(path))));
         }
+        let from = path.clone();
+        let companions = sidecars(&from);
         let to = if pile.is_trash {
             None
         } else {
-            let name = free_name(&dir, &file_label(path), &taken);
-            taken.push(name.clone());
+            let name = pick_name(&dir, &file_label(path), &mut taken, &companions);
             Some(dir.join(name))
         };
-        items.push(Item { id: 0, card_id: None, from: path.clone(), to, step: "planned".into() });
+        let extras = companions
+            .into_iter()
+            .map(|p| {
+                let dst = to.as_ref().map(|t| with_stem(t, &p));
+                (p, dst)
+            })
+            .collect();
+        items.push(Item { id: 0, card_id: None, from, to, extras, step: "planned".into() });
     }
 
     let tx = conn.transaction()?;
@@ -355,14 +475,17 @@ fn move_into(
     let move_id = tx.last_insert_rowid();
     for it in items.iter_mut() {
         let cross = it.to.as_deref().map(|to| !same_root(&it.from, to)).unwrap_or(false);
+        let extras: Vec<(String, Option<String>)> =
+            it.extras.iter().map(|(f, t)| (f.to_string_lossy().into_owned(), t.as_ref().map(|p| p.to_string_lossy().into_owned()))).collect();
         tx.execute(
-            "INSERT INTO move_item(move_id, card_id, from_path, to_path, cross_volume, step) VALUES (?1, ?2, ?3, ?4, ?5, 'planned')",
+            "INSERT INTO move_item(move_id, card_id, from_path, to_path, cross_volume, step, extras) VALUES (?1, ?2, ?3, ?4, ?5, 'planned', ?6)",
             params![
                 move_id,
                 it.card_id,
                 it.from.to_string_lossy(),
                 it.to.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                cross
+                cross,
+                serde_json::to_string(&extras).unwrap_or_else(|_| "[]".into())
             ],
         )?;
         it.id = tx.last_insert_rowid();
@@ -378,9 +501,9 @@ fn move_into(
                 set_step(conn, item_id, "copied")?;
                 conn.execute("UPDATE move_item SET cross_volume = 1 WHERE id = ?1", params![item_id])?;
                 Ok(())
-            }),
-            None => retry(|| trash::delete(&from).map_err(io::Error::other))
-                .map_err(|e| AppError::new("TRASH", format!("Не получилось отправить «{}» в корзину ({e}). Проверь, что корзина включена для этого диска, и попробуй снова.", file_label(&from)))),
+            })
+            .and_then(|_| move_extras(item, rename)),
+            None => trash_file(&from).and_then(|_| trash_extras(item)),
         };
         match result {
             Ok(()) => {
@@ -614,6 +737,11 @@ pub fn undo_with(conn: &Connection, move_id: i64, rename: RenameFn) -> AppResult
                 if !it.from.exists() {
                     trash_restore(&it.from)?;
                 }
+                for (from, _) in it.extras.iter().rev() {
+                    if !from.exists() {
+                        trash_restore(from)?;
+                    }
+                }
             }
             Some(to) => {
                 if to.exists() && !it.from.exists() {
@@ -621,6 +749,15 @@ pub fn undo_with(conn: &Connection, move_id: i64, rename: RenameFn) -> AppResult
                         fs::create_dir_all(parent).map_err(|e| io_error(&e, parent))?;
                     }
                     transfer(to, &it.from, rename, || Ok(()))?;
+                }
+                for (from, side) in it.extras.iter().rev() {
+                    if let Some(side) = side
+                        && side.exists() && !from.exists() {
+                            if let Some(parent) = from.parent() {
+                                fs::create_dir_all(parent).map_err(|e| io_error(&e, parent))?;
+                            }
+                            transfer(side, from, rename, || Ok(()))?;
+                        }
                 }
             }
         }
@@ -771,6 +908,38 @@ mod tests {
         assert!(e.deck.join("a.mp4").exists());
         assert!(!e.table.join("Мемы/a.mp4").exists());
         assert_eq!(status(&e, c), "in_deck");
+    }
+
+    #[test]
+    fn raw_sidecars_travel_and_come_back() {
+        let mut e = env();
+        let c = card(&e, "a.NEF", b"raw");
+        fs::write(e.deck.join("a.XMP"), b"edits").unwrap();
+        fs::write(e.deck.join("a.dop"), b"dxo").unwrap();
+        let m = place(&mut e.conn, &[c], e.pile, "key").unwrap();
+        assert!(e.table.join("Мемы/a.NEF").exists());
+        assert!(e.table.join("Мемы/a.XMP").exists());
+        assert!(e.table.join("Мемы/a.dop").exists());
+        assert!(!e.deck.join("a.XMP").exists());
+        undo(&e.conn, m.id).unwrap();
+        assert!(e.deck.join("a.NEF").exists());
+        assert!(e.deck.join("a.XMP").exists());
+        assert!(e.deck.join("a.dop").exists());
+        assert!(!e.table.join("Мемы/a.XMP").exists());
+        assert!(!e.table.join("Мемы/a.dop").exists());
+    }
+
+    #[test]
+    fn raw_sidecars_follow_the_renamed_main() {
+        let mut e = env();
+        fs::write(e.table.join("Мемы/a.NEF"), b"old").unwrap();
+        let c = card(&e, "a.NEF", b"raw");
+        fs::write(e.deck.join("a.XMP"), b"edits").unwrap();
+        place(&mut e.conn, &[c], e.pile, "key").unwrap();
+        assert!(e.table.join("Мемы/a (2).NEF").exists());
+        assert!(e.table.join("Мемы/a (2).XMP").exists());
+        assert!(e.table.join("Мемы/a.NEF").exists());
+        assert!(!e.deck.join("a.XMP").exists());
     }
 
     fn with_trash(e: &Env) -> i64 {

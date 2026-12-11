@@ -9,6 +9,7 @@ mod media;
 mod moves;
 mod paths;
 mod photo;
+mod raw;
 mod series;
 mod piles;
 mod review;

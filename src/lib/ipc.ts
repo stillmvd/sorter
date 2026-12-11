@@ -210,7 +210,8 @@ export function errorText(e: unknown): string {
 
 export const media = (path: string) => convertFileSrc(path, "media");
 
-export const isPhotoPath = (path: string) => /\.(jpe?g|png|webp|gif)$/i.test(path);
+export const isPhotoPath = (path: string) => /\.(jpe?g|png|webp|gif|nef|nrw|arw)$/i.test(path);
+export const isRawPath = (path: string) => /\.(nef|nrw|arw)$/i.test(path);
 
 export const frameSrc = (cacheDir: string, card: Card, i: number) =>
   `${media([cacheDir, card.id, `${i}.jpg`].join("\\"))}?s=${card.stage}${card.frames}`;

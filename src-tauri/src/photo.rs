@@ -32,6 +32,9 @@ pub fn look_corr(a: &[u8], b: &[u8]) -> f32 {
 }
 
 pub fn read(path: &Path) -> Result<PhotoMeta, String> {
+    if crate::deck::is_raw(path) {
+        return read_raw(path);
+    }
     let mut decoder = ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -43,19 +46,29 @@ pub fn read(path: &Path) -> Result<PhotoMeta, String> {
     let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     img.apply_orientation(orientation);
     let (taken, camera) = raw.as_deref().map(exif_fields).unwrap_or((None, None));
+    let (w, h) = (img.width(), img.height());
+    Ok(build(img, w, h, taken, camera))
+}
+
+fn read_raw(path: &Path) -> Result<PhotoMeta, String> {
+    let m = crate::raw::read(path)?;
+    Ok(build(DynamicImage::ImageRgb8(m.image), m.width, m.height, m.taken, m.camera))
+}
+
+fn build(img: DynamicImage, width: u32, height: u32, taken: Option<i64>, camera: Option<String>) -> PhotoMeta {
     let thumb = img.thumbnail(THUMB, THUMB).to_rgb8();
     let gray = imageops::grayscale(&thumb);
     let small = imageops::resize(&gray, GRID, GRID, imageops::FilterType::Triangle);
-    Ok(PhotoMeta {
-        width: img.width(),
-        height: img.height(),
+    PhotoMeta {
+        width,
+        height,
         taken,
         camera,
         phash: phash(&small, [0.0, 1.0, 0.0, 1.0]),
         sharp: sharpness(&gray),
         look: imageops::resize(&gray, LOOK, LOOK, imageops::FilterType::Triangle).into_raw(),
         thumb,
-    })
+    }
 }
 
 pub fn sharpness(g: &GrayImage) -> f32 {

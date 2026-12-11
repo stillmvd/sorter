@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const VIDEO_EXT: [&str; 6] = ["mp4", "mov", "mkv", "webm", "avi", "m4v"];
 pub const PHOTO_EXT: [&str; 5] = ["jpg", "jpeg", "png", "webp", "gif"];
+pub const RAW_EXT: [&str; 3] = ["nef", "nrw", "arw"];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,7 +72,11 @@ pub fn is_video(path: &Path) -> bool {
 }
 
 pub fn is_photo(path: &Path) -> bool {
-    has_ext(path, &PHOTO_EXT)
+    has_ext(path, &PHOTO_EXT) || is_raw(path)
+}
+
+pub fn is_raw(path: &Path) -> bool {
+    has_ext(path, &RAW_EXT)
 }
 
 pub fn surely_gone(path: &Path) -> bool {
@@ -84,11 +89,18 @@ pub fn is_media(path: &Path) -> bool {
 
 pub fn media_name(name: &str) -> bool {
     let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    !name.starts_with('.') && (VIDEO_EXT.contains(&ext.as_str()) || PHOTO_EXT.contains(&ext.as_str()))
+    !name.starts_with('.')
+        && (VIDEO_EXT.contains(&ext.as_str()) || PHOTO_EXT.contains(&ext.as_str()) || RAW_EXT.contains(&ext.as_str()))
 }
 
 pub fn photo_name(name: &str) -> bool {
-    Path::new(name).extension().map(|e| PHOTO_EXT.contains(&e.to_string_lossy().to_lowercase().as_str())).unwrap_or(false)
+    Path::new(name)
+        .extension()
+        .map(|e| {
+            let e = e.to_string_lossy().to_lowercase();
+            PHOTO_EXT.contains(&e.as_str()) || RAW_EXT.contains(&e.as_str())
+        })
+        .unwrap_or(false)
 }
 
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -448,6 +460,24 @@ mod tests {
         assert_eq!(row("a.mp4"), ("in_deck".to_string(), "embedded".to_string()));
         assert_eq!(row("b.mp4"), ("in_deck".to_string(), "new".to_string()));
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM card", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn raw_media_is_a_photo() {
+        let tmp = TempDir::new().unwrap();
+        let deck = tmp.path().to_string_lossy().into_owned();
+        fs::write(tmp.path().join("a.NEF"), b"x").unwrap();
+        fs::write(tmp.path().join("b.XMP"), b"x").unwrap();
+        fs::write(tmp.path().join("c.ARW"), b"x").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        db::open_deck(&conn, &deck);
+        assert_eq!(sync(&conn, &deck).unwrap().added.len(), 2);
+        let photos = window(&conn, 0, 10, "photo").unwrap();
+        assert_eq!(photos.iter().map(|c| c.file_name.as_str()).collect::<Vec<_>>(), vec!["a.NEF", "c.ARW"]);
+        assert_eq!(photos[0].kind, "photo");
+        assert!(media_name("x.nef") && media_name("x.NEF") && !media_name("x.xmp"));
+        assert!(photo_name("x.nef") && photo_name("x.ARW") && !photo_name("x.xmp"));
     }
 
     #[test]

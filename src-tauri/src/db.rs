@@ -167,6 +167,10 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    let has_extras: bool = conn.prepare("SELECT 1 FROM pragma_table_info('move_item') WHERE name = 'extras'")?.exists([])?;
+    if !has_extras {
+        conn.execute("ALTER TABLE move_item ADD COLUMN extras TEXT NOT NULL DEFAULT '[]'", [])?;
+    }
     if get_setting(conn, "redeveloped_fragmented")?.is_none() {
         conn.execute(
             "UPDATE card SET stage = CASE WHEN status IN ('in_deck','deferred') THEN 'new' ELSE 'meta' END, frames = 0

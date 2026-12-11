@@ -1,4 +1,4 @@
-import type { Card } from "../../lib/ipc";
+import { isRawPath, type Card } from "../../lib/ipc";
 
 const mb = (b: number) => (b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1).replace(".", ",")} МБ` : `${Math.max(1, Math.round(b / 1024))} КБ`);
 
@@ -39,7 +39,7 @@ export function Facts({ card }: { card: Card }) {
       v: `${card.width} × ${card.height}`,
       note: photo ? `${((card.width * card.height) / 1e6).toFixed(1).replace(".", ",").replace(",0", "")} Мп` : undefined,
     });
-  rows.push({ k: "Размер", v: mb(card.size), note: format });
+  rows.push({ k: "Размер", v: mb(card.size), note: isRawPath(card.fileName) ? `${format} · RAW` : format });
   return (
     <div className="flex flex-col rounded-[20px] bg-raised px-4 py-1.5">
       {rows.map((r, i) => (

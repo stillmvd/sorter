@@ -254,7 +254,7 @@ pub fn status(conn: &Connection, paused: bool, printed: (i64, i64)) -> rusqlite:
         embedded,
         stage,
         speed: 0.0,
-        ready: stage == "done",
+        ready: done == total && stage != "dupes",
         scope: scope.name(),
         search,
     })
@@ -409,6 +409,10 @@ fn save(conn: &Connection, id: i64, path: &Path, result: Option<Developed>) -> r
                taken_at = COALESCE(?8, taken_at), taken_from = CASE WHEN ?8 IS NULL THEN taken_from ELSE 'exif' END
              WHERE id = ?1",
             params![id, m.width, m.height, orientation(m.width, m.height), m.camera, m.phash as i64, m.sharp, m.taken, m.look],
+        ),
+        None if deck::is_raw(path) => conn.execute(
+            "UPDATE card SET stage = 'broken', error = ?2 WHERE id = ?1",
+            params![id, "Не удалось прочитать превью этого RAW — разложить его всё равно можно."],
         ),
         None if deck::is_photo(path) => conn.execute(
             "UPDATE card SET stage = 'broken', error = ?2 WHERE id = ?1",
@@ -896,6 +900,25 @@ mod tests {
         dupes::search::start(&conn, dupes::search::SearchSpec { deck: true, ..Default::default() }).unwrap();
         let s = status(&conn, false, dupes::printed(&conn).unwrap()).unwrap();
         assert_eq!((s.stage, s.search), ("dupes", true));
+    }
+
+    #[test]
+    fn hints_wait_does_not_close_the_deck() {
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck");
+        fs::create_dir_all(&deck).unwrap();
+        fs::write(deck.join("a.jpg"), b"a").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        db::open_deck(&conn, &deck.to_string_lossy());
+        conn.execute(
+            "INSERT INTO card(deck_path, file_name, size, mtime, position, stage, frames) VALUES (?1, 'a.jpg', 1, 0, 0, 'frames', 1)",
+            params![deck.to_string_lossy()],
+        )
+        .unwrap();
+        db::set_setting(&conn, "hints_enabled", "1").unwrap();
+        let s = status(&conn, false, (0, 0)).unwrap();
+        assert_eq!((s.stage, s.ready, s.embedded), ("hints", true, 0));
     }
 
     #[test]

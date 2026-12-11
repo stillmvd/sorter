@@ -61,6 +61,17 @@ pub fn serve(app: &AppHandle, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     if !state.roots().iter().any(|root| inside(&path, root)) {
         return reply(StatusCode::FORBIDDEN);
     }
+    if crate::deck::is_raw(&path) {
+        return match crate::raw::preview(&path) {
+            Ok(p) => Response::builder()
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(crate::raw::oriented_jpeg(&p.bytes, p.orientation))
+                .unwrap(),
+            Err(_) => reply(StatusCode::NOT_FOUND),
+        };
+    }
     let Ok(mut file) = File::open(&path) else {
         return reply(StatusCode::NOT_FOUND);
     };

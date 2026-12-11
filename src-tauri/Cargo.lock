@@ -3273,6 +3273,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "raw-files"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f06c619b6413b9124610cba188f6619eb3eace7ff813b426bd6092222b67838"
+
+[[package]]
 name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3992,6 +3998,7 @@ dependencies = [
  "notify",
  "notify-debouncer-full",
  "ort",
+ "raw-files",
  "rusqlite",
  "serde",
  "serde_json",
